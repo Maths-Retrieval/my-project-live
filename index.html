@@ -1,0 +1,938 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Spaced Retrieval Tracker (Cloud Synced)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously,
+            signInWithCustomToken, // Used for Canvas environment's provided token
+            onAuthStateChanged 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            doc, 
+            setDoc, 
+            onSnapshot, 
+            collection, 
+            query, 
+            deleteDoc,
+            setLogLevel 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+
+        // --- GLOBAL CANVAS VARIABLES (REQUIRED FOR CONFIG) ---
+        // These variables are automatically injected by the environment.
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // Ensure debug logging is enabled for visibility
+        setLogLevel('Debug');
+
+
+        // --- FIREBASE INITIALIZATION ---
+        let app, db, auth;
+        let userId = null;
+        let isAuthReady = false;
+        
+        try {
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+        } catch(e) {
+            console.error("Failed to initialize Firebase:", e);
+            document.getElementById('firebase-status').textContent = "🔴 Firestore Offline (Init Error)";
+        }
+
+
+        // --- CORE APPLICATION STATE ---
+        let atomsHistory = [];
+        let atomsDueToday = []; 
+        let atomsUpcoming = []; 
+        let uniqueClasses = new Set(); 
+        let currentFilterClass = 'ALL'; 
+        let userName = ''; // Fetched from 'user_profile' document
+        
+        // Dynamic Date Control: Tracks if the user has manually changed the view date.
+        // If false, the system can automatically update the date across midnight.
+        let isManualViewDate = false; 
+
+        // --- AUTH & DATA SETUP ---
+
+        const startApp = async () => {
+            if (!auth || !db) {
+                document.getElementById('firebase-status').textContent = "🔴 Firestore Offline (Init Error)";
+                return;
+            }
+
+            // 1. Sign In using Canvas Token or Anonymously
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch(error) {
+                console.error("Authentication failed:", error);
+                document.getElementById('firebase-status').textContent = "🔴 Firestore Offline (Auth Failed)";
+                return;
+            }
+
+            // 2. Auth State Listener
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                    isAuthReady = true;
+                    // Displaying the anonymous User ID for troubleshooting
+                    document.getElementById('firebase-status').textContent = `🟢 Firestore Online. User ID: ${userId.substring(0, 8)}...`;
+                    
+                    // Start listening for data changes
+                    setupUserProfileListener();
+                    setupAtomsListener(); 
+                    
+                } else {
+                    isAuthReady = false;
+                    userId = null;
+                    document.getElementById('firebase-status').textContent = "🟠 Authentication Pending/Anonymous";
+                }
+            });
+        };
+        
+        // --- FIRESTORE COLLECTION PATHS ---
+
+        // Private path for user data: /artifacts/{appId}/users/{userId}/
+        const getUserProfilePath = (uid) => `artifacts/${appId}/users/${uid}/user_profile`;
+        const getAtomsCollectionPath = (uid) => `artifacts/${appId}/users/${uid}/atoms`;
+
+
+        // --- FIRESTORE DATA LISTENERS ---
+
+        // Listener for the user's name/profile settings
+        const setupUserProfileListener = () => {
+            if (!userId) return;
+            // Document path: /artifacts/{appId}/users/{userId}/user_profile/settings
+            const docRef = doc(db, getUserProfilePath(userId), 'settings'); 
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    userName = docSnap.data().name || '';
+                    // Pre-fill the "Logged By" field with the stored name
+                    document.getElementById('logged-by-field').value = userName; 
+                }
+            }, (error) => {
+                console.error("Error setting up user profile listener:", error);
+            });
+        };
+        
+        // Listener for the main Atoms data
+        const setupAtomsListener = () => {
+            if (!userId) return;
+            // Collection path: /artifacts/{appId}/users/{userId}/atoms
+            const atomsRef = collection(db, getAtomsCollectionPath(userId));
+            
+            // NOTE: Fetch all and sort in memory to avoid requiring Firebase indexes.
+            onSnapshot(atomsRef, (snapshot) => {
+                const fetchedAtoms = [];
+                snapshot.forEach(doc => {
+                    fetchedAtoms.push({ id: doc.id, ...doc.data() });
+                });
+
+                atomsHistory = fetchedAtoms;
+                
+                // Sort by dateTaught (newest first) in memory
+                atomsHistory.sort((a, b) => new Date(b.dateTaught) - new Date(a.dateTaught)); 
+
+                // Refresh class sets
+                uniqueClasses = new Set(atomsHistory
+                    .map(atom => atom.classField)
+                    .filter(field => field)
+                );
+
+                renderClassDatalists();
+                renderClassFilter();
+                renderTracker();
+
+            }, (error) => {
+                console.error("Error setting up atoms listener:", error);
+            });
+        };
+
+        // --- Core Application Logic ---
+
+        // Helper function to add/subtract days to a date
+        const adjustDate = (date, days) => {
+            const result = new Date(date);
+            result.setDate(result.getDate() + days);
+            return result;
+        };
+        
+        const addDays = (date, days) => adjustDate(date, days);
+
+        // Format date as YYYY-MM-DD
+        const formatDate = (date) => date.toISOString().split('T')[0];
+        
+        // Format date for display
+        const displayDate = (date) => new Date(date).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short' });
+
+        // DYNAMIC SCHEDULING: New logic based on teacher's initial difficulty rating
+        const calculateRetrievalDates = (dateTaught, difficulty) => {
+            const dt = new Date(dateTaught);
+            const dates = {};
+            let intervals;
+            
+            const d = difficulty ? difficulty.toUpperCase() : 'MEDIUM'; 
+
+            switch (d) {
+                case 'HARD':
+                    intervals = [1, 3, 7, 14]; 
+                    break;
+                case 'EASY':
+                    intervals = [4, 14]; 
+                    break;
+                case 'MEDIUM': 
+                default:
+                    intervals = [2, 7, 30]; 
+                    break;
+            }
+            
+            intervals.forEach((days, index) => {
+                const retrievalName = `r${index + 1}`;
+                dates[retrievalName] = formatDate(addDays(dt, days));
+            });
+
+            return dates;
+        };
+
+        const getDifficultyDisplay = (difficulty) => {
+            const d = difficulty ? difficulty.toUpperCase() : 'MEDIUM';
+            let label, colorClass;
+            
+            switch (d) {
+                case 'EASY': 
+                    label = 'Easy'; 
+                    colorClass = 'text-green-600';
+                    break;
+                case 'MEDIUM': 
+                    label = 'Medium'; 
+                    colorClass = 'text-yellow-600';
+                    break;
+                case 'HARD': 
+                default:
+                    label = 'Hard'; 
+                    colorClass = 'text-red-600';
+                    break;
+            }
+            return `<span class="${colorClass} font-semibold">${label}</span>`;
+        };
+        
+        const renderClassDatalists = () => {
+            const datalist = document.getElementById('class-list');
+            if (datalist) {
+                datalist.innerHTML = '';
+                uniqueClasses.forEach(className => {
+                    const option = document.createElement('option');
+                    option.value = className;
+                    datalist.appendChild(option);
+                });
+            }
+        };
+
+        const renderClassFilter = () => {
+            const select = document.getElementById('class-filter');
+            if (select) {
+                const currentSelection = currentFilterClass;
+                select.innerHTML = ''; 
+
+                let optionAll = document.createElement('option');
+                optionAll.value = 'ALL';
+                optionAll.textContent = '📚 All Classes (Global View)';
+                select.appendChild(optionAll);
+
+                const sortedClasses = Array.from(uniqueClasses).sort();
+                sortedClasses.forEach(className => {
+                    const option = document.createElement('option');
+                    option.value = className;
+                    option.textContent = className;
+                    select.appendChild(option);
+                });
+                
+                if (sortedClasses.includes(currentSelection) || currentSelection === 'ALL') {
+                    select.value = currentSelection;
+                } else {
+                    currentFilterClass = 'ALL';
+                    select.value = 'ALL';
+                }
+            }
+        };
+        
+        window.filterByClass = (selectElement) => {
+            currentFilterClass = selectElement.value;
+            renderTracker();
+        };
+        
+        window.adjustDateInput = (inputId, days) => {
+            const input = document.getElementById(inputId);
+            if (!input) return;
+
+            // Only mark as manual change if the user adjusts the view date
+            if (inputId === 'current-view-date') {
+                isManualViewDate = true;
+            }
+
+            const dateValue = input.value || formatDate(new Date()); 
+            
+            // Note: input.value returns a string, creating a new Date object handles timezone offset issues when adjusting days.
+            const baseDate = new Date(dateValue);
+            const newDate = adjustDate(baseDate, days);
+            input.value = formatDate(newDate);
+
+            if (inputId === 'current-view-date') {
+                renderTracker();
+            }
+        };
+
+
+        const renderTracker = () => {
+            const actionBoard = document.getElementById('action-board');
+            const upcomingBoard = document.getElementById('upcoming-board'); 
+            const historyBody = document.getElementById('history-body');
+
+            const viewDateInput = document.getElementById('current-view-date');
+            
+            // Use the date from the input field
+            const effectiveDate = viewDateInput && viewDateInput.value ? new Date(viewDateInput.value) : new Date();
+            const today = formatDate(effectiveDate); // Use the formatted date for comparison
+            
+            document.getElementById('display-today-date').textContent = new Date(effectiveDate).toLocaleDateString('en-NZ', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+            
+            
+            actionBoard.innerHTML = '';
+            upcomingBoard.innerHTML = '';
+            historyBody.innerHTML = '';
+            
+            atomsDueToday = []; 
+            atomsUpcoming = []; 
+            
+            // --- 0. Filtering Logic ---
+            let atomsToProcess = atomsHistory;
+            if (currentFilterClass !== 'ALL') {
+                atomsToProcess = atomsHistory.filter(atom => atom.classField === currentFilterClass);
+            }
+            
+            if (!isAuthReady) {
+                 historyBody.innerHTML = '<tr><td colspan="10" class="text-center py-4 text-gray-500">Connecting to cloud database...</td></tr>';
+                 actionBoard.innerHTML = '<p class="text-center py-8 text-gray-500">Connecting to cloud database...</p>';
+                 return;
+            }
+
+            atomsToProcess.forEach(atom => { 
+                const retrievalDates = calculateRetrievalDates(atom.dateTaught, atom.difficulty);
+                const maxStage = Object.keys(retrievalDates).length;
+
+                // Check Retrieval Stages
+                
+                // R1 Check
+                if (atom.r1Status === 'PENDING' && retrievalDates.r1) {
+                    if (today >= retrievalDates.r1) atomsDueToday.push({ atom, type: 'R1', dueDate: retrievalDates.r1 });
+                    else atomsUpcoming.push({ atom, type: 'R1', dueDate: retrievalDates.r1 });
+                }
+                // R2 Check
+                if (atom.r1Status === 'DONE' && atom.r2Status === 'PENDING' && retrievalDates.r2) {
+                    if (today >= retrievalDates.r2) atomsDueToday.push({ atom, type: 'R2', dueDate: retrievalDates.r2 });
+                    else atomsUpcoming.push({ atom, type: 'R2', dueDate: retrievalDates.r2 });
+                }
+                // R3 Check
+                if (atom.r2Status === 'DONE' && atom.r3Status === 'PENDING' && retrievalDates.r3) {
+                    if (today >= retrievalDates.r3) atomsDueToday.push({ atom, type: 'R3', dueDate: retrievalDates.r3 });
+                    else atomsUpcoming.push({ atom, type: 'R3', dueDate: retrievalDates.r3 });
+                }
+                // R4 Check (Only for HARD atoms)
+                if (atom.r3Status === 'DONE' && atom.r4Status === 'PENDING' && retrievalDates.r4 && maxStage === 4) {
+                    if (today >= retrievalDates.r4) atomsDueToday.push({ atom, type: 'R4', dueDate: retrievalDates.r4 });
+                    else atomsUpcoming.push({ atom, type: 'R4', dueDate: retrievalDates.r4 });
+                }
+
+
+                // --- Render History Row ---
+                const classField = atom.classField || 'N/A';
+                const difficultyDisplay = getDifficultyDisplay(atom.difficulty);
+                const taughtDateDisplay = new Date(atom.dateTaught).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' });
+                const loggedByDisplay = atom.loggedBy || 'System';
+
+                const row = `
+                    <tr class="hover:bg-gray-50 transition duration-150">
+                        <td class="px-4 py-3 text-sm font-medium text-gray-900">${atom.atomName}</td>
+                        <td class="px-4 py-3 text-sm font-medium text-indigo-600">${classField}</td>
+                        <td class="px-4 py-3 text-sm text-gray-600">${taughtDateDisplay}</td>
+                        <td class="px-4 py-3 text-sm text-center">${difficultyDisplay}</td>
+                        <td class="px-4 py-3 text-sm text-gray-700">${loggedByDisplay}</td>
+                        ${renderStatusCell('R1', atom.r1Status, atom.id, retrievalDates.r1)}
+                        ${renderStatusCell('R2', atom.r2Status, atom.id, retrievalDates.r2)}
+                        ${renderStatusCell('R3', atom.r3Status, atom.id, retrievalDates.r3)}
+                        ${renderStatusCell('R4', atom.r4Status, atom.id, retrievalDates.r4)}
+                        <td class="px-4 py-3 text-center">
+                            <button onclick="confirmDelete('${atom.id}', '${atom.atomName}')" 
+                                class="text-red-500 hover:text-red-700 transition duration-150 p-1 rounded-full hover:bg-red-50"
+                                title="Delete Atom">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+                            </button>
+                        </td>
+                    </tr>
+                `;
+                historyBody.insertAdjacentHTML('beforeend', row);
+            });
+            
+            if (atomsToProcess.length === 0) {
+                 historyBody.innerHTML = '<tr><td colspan="10" class="text-center py-4 text-gray-500">No atoms recorded yet.</td></tr>';
+            }
+
+
+            // 2. Render Action Board (Due Today)
+            if (atomsDueToday.length === 0) {
+                actionBoard.innerHTML = '<p class="text-center py-8 text-lg font-semibold text-green-600">🎉 Nothing due on this date!</p>';
+            } else {
+                atomsDueToday.sort((a, b) => {
+                    const stageOrder = { 'R4': 4, 'R3': 3, 'R2': 2, 'R1': 1 };
+                    const stageDiff = stageOrder[b.type] - stageOrder[a.type];
+                    if (stageDiff !== 0) return stageDiff;
+                    return new Date(a.dueDate) - new Date(b.dueDate);
+                });
+                
+                atomsDueToday.forEach(item => {
+                    const statusClass = item.type === 'R4' ? 'bg-red-200 text-red-900' :
+                                        item.type === 'R3' ? 'bg-red-100 text-red-800' : 
+                                        item.type === 'R2' ? 'bg-yellow-100 text-yellow-800' : 'bg-blue-100 text-blue-800';
+                    const retrievalVerb = item.type === 'R1' ? 'Recall/Define' : 
+                                            item.type === 'R2' ? 'Apply/Interleave' : 
+                                            item.type === 'R3' ? 'Synthesize/Transfer' : 'Review/Lock-in';
+                    const classTag = item.atom.classField ? `<span class="ml-3 px-2 py-0.5 rounded-full text-xs font-semibold bg-white/50">${item.atom.classField}</span>` : '';
+                    
+                    const difficultyLabel = item.atom.difficulty ? item.atom.difficulty.toUpperCase() === 'EASY' ? 'Easy' : item.atom.difficulty.toUpperCase() === 'MEDIUM' ? 'Medium' : 'Hard' : '';
+                    const difficultyTag = difficultyLabel ? `<span class="ml-3 px-2 py-0.5 rounded-full text-xs font-semibold bg-white/50">${difficultyLabel}</span>` : '';
+                    const taughtDateDisplay = new Date(item.atom.dateTaught).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short' });
+                    const loggedByTag = item.atom.loggedBy ? `<span class="ml-3 text-xs text-gray-700/80">Logged by: ${item.atom.loggedBy}</span>` : '';
+
+
+                    const itemHtml = `
+                        <div class="p-4 rounded-lg shadow-md ${statusClass} flex justify-between items-center mb-3">
+                            <div>
+                                <span class="font-bold text-lg">${item.atom.atomName}</span>
+                                <span class="ml-3 px-3 py-1 rounded-full text-xs font-semibold bg-white/50">${item.type} DUE</span>
+                                ${classTag}
+                                ${difficultyTag}
+                                <p class="text-sm mt-1">
+                                    Target Activity: **${retrievalVerb}** | Taught: ${taughtDateDisplay}
+                                    ${loggedByTag}
+                                </p>
+                            </div>
+                            <button onclick="markAsDone('${item.atom.id}', '${item.type}')" 
+                                class="bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 px-4 rounded-full transition duration-150 shadow-md">
+                                Mark Done
+                            </button>
+                        </div>
+                    `;
+                    actionBoard.insertAdjacentHTML('beforeend', itemHtml);
+                });
+            }
+
+            // 3. Render Upcoming Board
+            if (atomsUpcoming.length === 0) {
+                upcomingBoard.innerHTML = '<p class="text-center py-4 text-gray-500">No pending Atoms in the future.</p>';
+            } else {
+                atomsUpcoming.sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate));
+
+                atomsUpcoming.slice(0, 5).forEach(item => {
+                    const retrievalVerb = item.type === 'R1' ? 'Recall' : item.type === 'R2' ? 'Apply' : item.type === 'R3' ? 'Synthesize' : 'Lock-in';
+                    const classTag = item.atom.classField ? `<span class="text-xs text-gray-400"> (${item.atom.classField})</span>` : '';
+                    
+                    const difficulty = item.atom.difficulty ? item.atom.difficulty.toUpperCase() : '';
+                    const difficultyIcon = difficulty === 'HARD' ? '🔴' : difficulty === 'EASY' ? '🟢' : '🟡';
+                    const loggedByInitials = item.atom.loggedBy ? `(by ${item.atom.loggedBy.split(' ').map(n=>n[0]).join('')})` : '';
+
+                    const itemHtml = `
+                        <div class="p-3 border-b border-gray-100 last:border-b-0 flex justify-between items-center">
+                            <div class="text-sm">
+                                <span class="font-semibold text-gray-800">${item.atom.atomName}</span>
+                                ${classTag}
+                                <span class="ml-2 px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">${item.type} ${difficultyIcon}</span>
+                                <p class="text-xs text-gray-500 mt-0.5">Target: ${retrievalVerb} ${loggedByInitials}</p>
+                            </div>
+                            <div class="text-sm font-medium text-indigo-500">
+                                ${displayDate(item.dueDate)}
+                            </div>
+                        </div>
+                    `;
+                    upcomingBoard.insertAdjacentHTML('beforeend', itemHtml);
+                });
+                
+                if (atomsUpcoming.length > 5) {
+                    upcomingBoard.insertAdjacentHTML('beforeend', `<p class="text-center text-sm text-gray-400 mt-2">... and ${atomsUpcoming.length - 5} more upcoming atoms.</p>`);
+                }
+            }
+        };
+
+        const renderStatusCell = (type, status, id, dueDate) => {
+            if (!dueDate) {
+                 return `<td class="px-4 py-3 text-center">
+                            <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-gray-100 text-gray-400">N/A</span>
+                        </td>`;
+            }
+
+            let color, text, clickHandler = '';
+            
+            if (status === 'DONE') {
+                color = 'bg-green-100 text-green-800 cursor-pointer hover:bg-green-200';
+                text = 'Done (Undo)';
+                clickHandler = `onclick="markAsPending('${id}', '${type}')"`; 
+            } else {
+                // Check if due date is today or in the past
+                const effectiveDateInput = document.getElementById('current-view-date').value;
+                const isOverdue = effectiveDateInput >= dueDate;
+                
+                color = isOverdue ? 'bg-red-100 text-red-800 animate-pulse' : 'bg-gray-100 text-gray-500';
+                
+                const dateDisplay = displayDate(dueDate);
+                text = isOverdue ? `OVERDUE (${dateDisplay})` : `Pending (${dateDisplay})`;
+                
+                if (isOverdue) {
+                     clickHandler = `onclick="markAsDone('${id}', '${type}')"`; 
+                     color += ' cursor-pointer hover:bg-red-200';
+                }
+            }
+
+            return `
+                <td class="px-4 py-3 text-center">
+                    <span ${clickHandler} class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${color}">
+                        ${text}
+                    </span>
+                </td>
+            `;
+        };
+        
+        // --- FIRESTORE DATA MUTATION FUNCTIONS ---
+        
+        const updateAtomStatus = async (docId, retrievalType, newStatus) => {
+            if (!userId || !db) return console.error("Database not initialized or user not signed in.");
+
+            const docRef = doc(db, getAtomsCollectionPath(userId), docId);
+            const updateField = retrievalType.toLowerCase() + 'Status';
+            
+            try {
+                await setDoc(docRef, { [updateField]: newStatus }, { merge: true });
+                console.log(`Atom ${docId} ${retrievalType} status updated to ${newStatus}.`);
+            } catch(e) {
+                console.error("Error updating atom status:", e);
+            }
+        };
+
+        window.markAsDone = (docId, retrievalType) => {
+            updateAtomStatus(docId, retrievalType, 'DONE');
+        };
+        
+        window.markAsPending = (docId, retrievalType) => {
+            updateAtomStatus(docId, retrievalType, 'PENDING');
+        };
+        
+        window.confirmDelete = (docId, atomName) => {
+            const modal = document.getElementById('delete-modal');
+            const atomSpan = document.getElementById('delete-atom-name');
+            const confirmButton = document.getElementById('confirm-delete-btn');
+            
+            atomSpan.textContent = atomName;
+            confirmButton.onclick = () => {
+                deleteAtom(docId);
+                window.closeModal();
+            };
+            modal.classList.remove('hidden');
+        };
+        
+        window.closeModal = () => {
+            document.getElementById('delete-modal').classList.add('hidden');
+        };
+        
+        const deleteAtom = async (docId) => {
+            if (!userId || !db) return console.error("Database not initialized or user not signed in.");
+            
+            const docRef = doc(db, getAtomsCollectionPath(userId), docId);
+            try {
+                await deleteDoc(docRef);
+                console.log(`Atom ${docId} successfully deleted from Firestore.`);
+            } catch(e) {
+                console.error("Error deleting atom:", e);
+            }
+        };
+
+
+        // EXPOSED renderTracker TO GLOBAL WINDOW
+        window.renderTracker = renderTracker;
+        
+        // --- DYNAMIC DATE CHECKER ---
+        
+        /**
+         * Checks if the real-world date has changed since the view date was set.
+         * If the user hasn't manually adjusted the view date, it updates it.
+         */
+        const checkMidnight = () => {
+            if (isManualViewDate) {
+                // If the user has manually set the view date (e.g., simulating tomorrow),
+                // we leave the simulator date alone.
+                return;
+            }
+            
+            const currentViewDateInput = document.getElementById('current-view-date');
+            const today = formatDate(new Date());
+            
+            if (currentViewDateInput.value !== today) {
+                console.log(`Midnight detected. Updating view date from ${currentViewDateInput.value} to ${today}.`);
+                currentViewDateInput.value = today;
+                renderTracker(); // Rerender the tracker to show today's due items
+            }
+        };
+
+        // --- MAIN INITIALIZATION ON LOAD ---
+        window.onload = () => {
+            const todayStr = formatDate(new Date());
+            
+            // Set the date inputs to today's date automatically
+            document.getElementById('date-taught').value = todayStr;
+            document.getElementById('current-view-date').value = todayStr;
+            
+            // Start the Firebase connection and authentication process
+            startApp(); 
+            
+            // Start the dynamic check for midnight every 5 minutes (300,000 milliseconds)
+            // This ensures the due list updates automatically when the real date changes.
+            setInterval(checkMidnight, 300000); 
+
+            // --- Form Submission ---
+            const form = document.getElementById('add-atom-form');
+            if (form) {
+                form.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    if (!userId || !db) {
+                        const formMessage = document.getElementById('form-message');
+                        formMessage.textContent = "Cannot submit: Database not ready or authentication failed. Please check the status message above.";
+                        formMessage.classList.remove('hidden');
+                        return;
+                    }
+
+                    const atomName = document.getElementById('atom-name').value.trim();
+                    const classField = document.getElementById('class-field').value.trim(); 
+                    const dateTaught = document.getElementById('date-taught').value;
+                    const loggedBy = document.getElementById('logged-by-field').value.trim(); 
+                    
+                    const difficultyElement = document.querySelector('input[name="difficulty-rating"]:checked');
+                    const difficulty = difficultyElement ? difficultyElement.value : 'MEDIUM';
+
+                    
+                    if (!atomName || !dateTaught || !loggedBy) {
+                        const formMessage = document.getElementById('form-message');
+                        if (formMessage) {
+                            formMessage.textContent = "Please fill in all required fields (Atom, Date, Logged By).";
+                            formMessage.classList.remove('hidden');
+                        }
+                        return;
+                    }
+
+                    // 1. Save the user name to Firestore
+                    const profileDocRef = doc(db, getUserProfilePath(userId), 'settings');
+                    await setDoc(profileDocRef, { name: loggedBy }, { merge: true });
+                    userName = loggedBy;
+
+
+                    // 2. Create the new atom object for Firestore
+                    const newAtomData = {
+                        atomName,
+                        classField, 
+                        dateTaught: dateTaught, 
+                        difficulty,
+                        loggedBy: loggedBy,
+                        r1Status: 'PENDING',
+                        r2Status: 'PENDING',
+                        r3Status: 'PENDING',
+                        r4Status: 'PENDING', 
+                    };
+                    
+                    // Add the document to the 'atoms' collection (Firestore generates the ID)
+                    const atomsCollectionRef = collection(db, getAtomsCollectionPath(userId));
+                    try {
+                        // Use a random document ID (doc()) for new records
+                        await setDoc(doc(atomsCollectionRef), newAtomData); 
+                        console.log("Atom logged successfully to Firestore.");
+                    } catch(error) {
+                         console.error("Error writing new atom to Firestore:", error);
+                         const formMessage = document.getElementById('form-message');
+                         formMessage.textContent = `Error logging atom: ${error.message}`;
+                         formMessage.classList.remove('hidden');
+                    }
+
+                    document.getElementById('atom-name').value = '';
+                    document.getElementById('class-field').value = ''; 
+                    
+                    const formMessage = document.getElementById('form-message');
+                    if (formMessage) formMessage.classList.add('hidden');
+                });
+            } else {
+                console.error("add-atom-form element not found.");
+            }
+        };
+
+    </script>
+    <style>
+        .container-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.5rem;
+        }
+        @media (min-width: 1024px) {
+            .container-grid {
+                grid-template-columns: 1fr 2fr;
+            }
+        }
+        @keyframes pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.5; }
+        }
+        .animate-pulse {
+          animation: pulse 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
+        /* Style for date input container to align buttons and input */
+        .date-input-container {
+            display: flex;
+            align-items: center;
+            border: 1px solid #d1d5db; /* gray-300 */
+            border-radius: 0.375rem; /* rounded-md */
+            box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05); /* shadow-sm */
+            background-color: white;
+            margin-top: 0.25rem; /* mt-1 */
+        }
+        .date-input-container input[type="date"] {
+            flex-grow: 1;
+            padding: 0.5rem 0.75rem; /* py-2 px-3 */
+            border: none;
+            outline: none;
+            background-color: transparent;
+        }
+        .date-adjust-btn {
+            padding: 0.5rem 0.5rem;
+            color: #4f46e5; /* indigo-600 */
+            transition: background-color 0.15s;
+            line-height: 1;
+        }
+        .date-adjust-btn:hover {
+            background-color: #e0e7ff; /* indigo-100 */
+        }
+        .date-adjust-btn:first-child {
+            border-top-left-radius: 0.375rem;
+            border-bottom-left-radius: 0.375rem;
+        }
+        .date-adjust-btn:last-child {
+            border-top-right-radius: 0.375rem;
+            border-bottom-right-radius: 0.375rem;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 font-sans p-4 sm:p-8">
+
+    <div class="max-w-7xl mx-auto space-y-8">
+        <header class="mb-8 flex flex-col md:flex-row justify-between items-center">
+            <div class="text-center md:text-left">
+                <h1 class="4xl font-extrabold text-indigo-800">Dynamic Spaced Retrieval Planner (Cloud Synced)</h1>
+                <p class="mt-2 text-lg text-gray-600">Viewing schedule for: <span id="display-today-date" class="font-bold text-indigo-600">Loading...</span></p>
+                <!-- Status bar shows connection status and user ID -->
+                <div id="firebase-status" class="mt-2 font-medium text-sm text-gray-700">Attempting to connect to cloud database...</div>
+            </div>
+        </header>
+        
+        <!-- Class Filter Selector -->
+        <div class="bg-indigo-50 p-6 rounded-xl shadow-lg border border-indigo-300">
+            <h2 class="text-2xl font-bold text-indigo-700 mb-4 flex items-center">
+                <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2m-6 0h.01"></path></svg>
+                Class/Field Filter
+            </h2>
+            <div>
+                <label for="class-filter" class="block text-sm font-medium text-indigo-700">Select Class to View/Input:</label>
+                <select id="class-filter" 
+                    onchange="filterByClass(this)"
+                    class="mt-1 block w-full px-3 py-2 border border-indigo-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 bg-white text-lg font-semibold">
+                    <option value="ALL">📚 All Classes (Global View)</option>
+                    <!-- Options populated by renderClassFilter JS function -->
+                </select>
+            </div>
+        </div>
+
+        <div class="container-grid">
+            
+            <!-- Left Panel: Simulator, Action Board, Upcoming, Input -->
+            <div class="space-y-6">
+                
+                <!-- Date Simulator (with Arrows) -->
+                <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+                    <h2 class="text-2xl font-bold text-gray-700 mb-4">📅 Date Simulator</h2>
+                    <div>
+                        <label for="current-view-date" class="block text-sm font-medium text-gray-700">Change View Date:</label>
+                        <div class="date-input-container">
+                            <button type="button" onclick="adjustDateInput('current-view-date', -1)" class="date-adjust-btn" title="Previous Day">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+                            </button>
+                            <input type="date" id="current-view-date" 
+                                onchange="isManualViewDate = true; renderTracker()"
+                                class="text-center">
+                            <button type="button" onclick="adjustDateInput('current-view-date', 1)" class="date-adjust-btn" title="Next Day">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                            </button>
+                        </div>
+                        <p class="mt-2 text-xs text-gray-500">Change the date above to see what was/is/will be due. The app will update automatically after midnight if you don't change this manually.</p>
+                    </div>
+                </div>
+
+                <!-- Today's Retrieval Action Board -->
+                <div class="bg-white p-6 rounded-xl shadow-lg border border-indigo-200">
+                    <h2 class="text-2xl font-bold text-indigo-700 mb-4">🚨 Retrieval Actions Due</h2>
+                    <div id="action-board">
+                        <div class="text-center py-8 text-gray-500">Connecting to cloud database...</div>
+                    </div>
+                </div>
+                
+                <!-- Upcoming Board -->
+                <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+                    <h2 class="2xl font-bold text-gray-700 mb-4">🔮 Upcoming Retrieval (Next 5)</h2>
+                    <div id="upcoming-board">
+                        <div class="text-center py-4 text-gray-500">Connecting to cloud database...</div>
+                    </div>
+                </div>
+
+                <!-- Log New Lesson Form (Fixed Alignment) -->
+                <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+                    <h2 class="text-2xl font-bold text-gray-700 mb-4">➕ Log New Lesson/Atom</h2>
+                    <div id="form-message" class="hidden bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4" role="alert"></div>
+                    <form id="add-atom-form" class="space-y-4">
+                        <div>
+                            <label for="logged-by-field" class="block text-sm font-medium text-gray-700">Logged By (Name/Initials)</label>
+                            <input type="text" id="logged-by-field" placeholder="e.g., Mr. Smith" required 
+                                class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
+                            <p class="mt-1 text-xs text-gray-500">This name will be saved in the cloud under your login.</p>
+                        </div>
+                        <div>
+                            <label for="class-field" class="block text-sm font-medium text-gray-700">Class/Field</label>
+                            <input type="text" id="class-field" list="class-list" placeholder="e.g., Year 10 Algebra" required 
+                                class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
+                            <datalist id="class-list"></datalist>
+                        </div>
+                        <div>
+                            <label for="atom-name" class="block text-sm font-medium text-gray-700">Atom/Skill Taught</label>
+                            <input type="text" id="atom-name" placeholder="e.g., U1.A5: Simultaneous Equations" required 
+                                class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
+                        </div>
+                        
+                        <!-- Difficulty Rating -->
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700">How Did the Class Find it?</label>
+                            <div class="mt-1 flex flex-col sm:flex-row sm:space-x-6 space-y-2 sm:space-y-0">
+                                <label class="inline-flex items-center cursor-pointer p-2 rounded-lg bg-gray-50 hover:bg-gray-100 transition">
+                                    <input type="radio" name="difficulty-rating" value="EASY" required 
+                                        class="form-radio text-green-600 h-4 w-4" checked>
+                                    <span class="ml-2 text-sm text-gray-700">🟢 Easy</span>
+                                </label>
+                                <label class="inline-flex items-center cursor-pointer p-2 rounded-lg bg-gray-50 hover:bg-gray-100 transition">
+                                    <input type="radio" name="difficulty-rating" value="MEDIUM" required 
+                                        class="form-radio text-yellow-600 h-4 w-4">
+                                    <span class="ml-2 text-sm text-gray-700">🟡 Medium</span>
+                                </label>
+                                <label class="inline-flex items-center cursor-pointer p-2 rounded-lg bg-gray-50 hover:bg-gray-100 transition">
+                                    <input type="radio" name="difficulty-rating" value="HARD" required 
+                                        class="form-radio text-red-600 h-4 w-4">
+                                    <span class="ml-2 text-sm text-gray-700">🔴 Hard</span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- Date Taught (with Arrows) -->
+                        <div>
+                            <label for="date-taught" class="block text-sm font-medium text-gray-700">Date Taught</label>
+                            <div class="date-input-container">
+                                <button type="button" onclick="adjustDateInput('date-taught', -1)" class="date-adjust-btn" title="Previous Day">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+                                </button>
+                                <input type="date" id="date-taught" required class="text-center">
+                                <button type="button" onclick="adjustDateInput('date-taught', 1)" class="date-adjust-btn" title="Next Day">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-lg transition duration-200 shadow-md">
+                            Log Atom Taught
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <!-- Right Panel: Full History -->
+            <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+                <h2 class="text-2xl font-bold text-gray-700 mb-4">📚 Full Retrieval History</h2>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Atom</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Class/Field</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Taught</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Assessment</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Logged By</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">R1</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">R2</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">R3</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider" id="history-header-r4">R4</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-body" class="bg-white divide-y divide-gray-200">
+                            <!-- History rows will be injected here -->
+                            <tr><td colspan="10" class="text-center py-4 text-gray-500">Connecting to cloud database...</td></td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Local Storage Note Footer -->
+        <footer class="text-center pt-4 text-xs text-gray-400">
+            Data is now synced to the cloud and accessible across all devices you use to access this application.
+        </footer>
+    </div>
+    
+    <!-- DELETE CONFIRMATION MODAL -->
+    <div id="delete-modal" class="hidden fixed inset-0 bg-gray-600 bg-opacity-75 overflow-y-auto h-full w-full z-50">
+        <div class="relative top-20 mx-auto p-5 border w-96 shadow-lg rounded-xl bg-white transform transition-all duration-300">
+            <div class="mt-3 text-center">
+                <div class="mx-auto flex items-center justify-center h-12 w-12 rounded-full bg-red-100">
+                    <svg class="h-6 w-6 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+                </div>
+                <h3 class="text-xl leading-6 font-bold text-gray-900 mt-2">Confirm Deletion</h3>
+                <div class="mt-2 px-7 py-3">
+                    <p class="text-sm text-gray-500">
+                        Are you sure you want to delete the atom: "<span id="delete-atom-name" class="font-semibold text-red-600"></span>"? 
+                        <span class="block mt-1 font-medium">This action cannot be undone.</span>
+                    </p>
+                </div>
+                <div class="items-center px-4 py-3 flex justify-end space-x-4">
+                    <button onclick="closeModal()"
+                        class="px-4 py-2 bg-gray-200 text-gray-700 text-base font-medium rounded-lg shadow-sm hover:bg-gray-300 focus:outline-none transition duration-150">
+                        Cancel
+                    </button>
+                    <button id="confirm-delete-btn" 
+                        class="px-4 py-2 bg-red-600 text-white text-base font-medium rounded-lg shadow-md hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 transition duration-150">
+                        Yes, Delete It
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
